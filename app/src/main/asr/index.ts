@@ -16,6 +16,7 @@ import { createWhisperServer, recoverer, vadModelPath, whisperServerPath, type W
 import { clipStart, hearsClip } from './speedCheck'
 import { createTranscriber, type Line, type Transcribe } from './transcribe'
 import { meetingWords, respell, whisperPrompt } from '../vocab'
+import { createMistralTranscriber, mistralOn } from '../mistral'
 import type { TranscriptPartial } from '../../shared/types'
 import type { Chunk } from './chunker'
 import { MicInput } from './micInput'
@@ -252,6 +253,12 @@ export function hookTranscription(p: {
     if (p.transcriber) { const f = p.transcriber; transcribe = async (c, o) => f(c, (l, n, locked) => hear(l, n, locked), o) }
     // fake mode's stand-in is loaded only in fake mode, so it stays out of what real runs load
     else if (isFake()) transcribe = async (c, o) => (await import('./fake')).fakeTranscribe(c, o, promptOf(), whisperLanguage(spokenNow()))
+    // a Mistral key: Voxtral reads every chunk, no whisper-server and no speech model needed on disk
+    else if (mistralOn()) {
+      const wordsOf = () => { const m = p.store.meeting?.(id); return m ? meetingWords(m) : undefined }
+      transcribe = createMistralTranscriber({ language: () => options?.language ?? whisperLanguage(spokenNow()), words: wordsOf, prompt: promptOf,
+        onLanguage: (_t, lang, chars) => hear(lang, chars), signal: options?.signal })
+    }
     else {
       const model = p.modelPath()
       if (model) {

@@ -36,7 +36,13 @@ export type SetupDeps = {
   upgradePreference?: { load(): boolean; save(skipped: boolean): void }
   /** Windows and Linux: the speed check picks the speech model (a Mac never has it: turbo, as always) */
   speed?: SpeedDeps
+  /** notes and transcription run on Mistral's API: only the embedding model (meaning search) is downloaded */
+  mistral?: () => boolean
 }
+
+/** stand-ins for the model paths when Mistral does the work: never read from disk */
+export const MISTRAL_ASR = 'mistral:voxtral'
+export const MISTRAL_LLM = 'mistral:large'
 
 /** Where the models ended up, for the parts of the app that use them; llm once the first notes model is in (after ready) */
 export type Installed = { asr: string; /** whisper runs on the processor: it kept up there and not on the graphics */ asrCpu?: true; /** whisper can't keep up live here: meetings are transcribed after they end */ asrAfterMeeting?: true; /** smaller speech models already on disk, best first: one takes over when the processor is too slow for asr (#156) */ smallerAsr?: string[]; llm?: string; recommendedLlm?: string; /** meaning search across meetings; word search works without it */ embed?: string }
@@ -226,6 +232,17 @@ export class SetupController {
       const skipped = this.deps.upgradePreference?.load() ?? false
       const e = catalog.embedding
       const embedItem: Item = { url: e.url, sha256: e.sha256, bytes: e.bytes, dir: dirs.embed, fileName: fileNameFor(e.url) }
+
+      // Mistral: nothing to download to record or write notes; the small embedding model still comes for meaning search
+      if (this.deps.mistral?.()) {
+        console.info('MISTRAL', 'speech and notes on Mistral: no whisper or notes model to download')
+        this.backgroundItem = undefined
+        this.paths = { asr: MISTRAL_ASR, llm: MISTRAL_LLM }
+        this.set({ phase: 'ready', fraction: 1 })
+        for (const l of this.notesListeners) { try { l() } catch (err) { console.error('notes model listener failed', err) } }
+        this.background = this.startEmbedding(embedItem)
+        return
+      }
 
       // Windows and Linux: the speed check's stored pick for this computer, or the models it will time, best first
       const speed = hw.os === 'darwin' ? undefined : this.deps.speed

@@ -73,6 +73,7 @@ import { installAppMenu } from './appMenu'
 import { backendOrder, engineShim, SHIM, UtilityEngine } from './engine'
 import { createNotesModel } from './notes/model'
 import { FakeEngine } from './notes/fake'
+import { loadEnvFiles, MistralEngine, mistralOn } from './mistral'
 import { hookNotes } from './notes'
 import { hookReadAhead, readAheadAllowed } from './notes/readAhead'
 import { createQueue, isSmallMac, notesMemory } from './notes/queue'
@@ -110,6 +111,11 @@ app.setPath('userData', userDataDir())
 const systemCerts = trustSystemCertificates()
 mkdirSync(userDataDir(), { recursive: true })
 logToFile(join(userDataDir(), 'logs', 'main.log'))
+// Mistral: MISTRAL_API_KEY from app/.env.local in dev, or the profile's .env.local for a built app (never in fake mode)
+if (!isFake()) {
+  const envFiles = loadEnvFiles([app.getAppPath(), userDataDir()])
+  console.info('MISTRAL', mistralOn() ? `on (key from ${envFiles.join(', ') || 'the environment'}): notes and transcription go to Mistral's API` : 'off: no MISTRAL_API_KEY, the local models are used')
+}
 hookRendererErrors()
 // logged, never a dialog: one bad message or a failed promise must not stop a recording
 process.on('unhandledRejection', (err) => console.error('unhandled rejection', err))
@@ -233,6 +239,8 @@ function createSetup(): SetupController {
     ...(isFake() ? { sha256Override: 'FAKE' } : {}),
     // Windows and Linux: speech models timed on this computer (asr/speedCheck.ts); a Mac never is
     ...(platform === 'darwin' ? {} : { speed: { ...speedStore(speedFile()), measure: isFake() ? fakeMeasure() : (model: string, o?: { cpu?: boolean }) => measureSpeed(model, { binary: whisperServerPath(), vadModel: vadModelPath(), clip: speedClipPath() ?? '', cpu: o?.cpu }) } }),
+    // a Mistral key: whisper and the notes model are not downloaded
+    mistral: () => !isFake() && mistralOn(),
   })
 }
 /** what the speed check found (Windows and Linux) */
@@ -726,13 +734,15 @@ app.whenReady().then(() => {
   // Windows and Linux: a CUDA build that won't start finds no card; Vulkan is tried next, and kept when it finds one (#32)
   const saved = loadSettings(settingsFile)
   const backends = backendOrder(process.platform, process.env, saved.notesGpuBackend)
-  const engine = isFake() ? new FakeEngine() : new UtilityEngine(join(__dirname, 'engine.js'), {
+  const localEngine = isFake() ? new FakeEngine() : new UtilityEngine(join(__dirname, 'engine.js'), {
     gpuFallback: process.platform !== 'darwin', cpuCrashes: process.platform === 'linux' && !shim, ...(shim ? { preload: shim } : {}),
     backends, onBackend: (b) => { console.info('NOTES', `graphics found with ${b === 'auto' ? 'the default build' : b}; kept for next time`); updateSettings(settingsFile, { notesGpuBackend: b === 'vulkan' ? b : undefined }) },
     // the card ran out of memory (#165): fewer layers from the next launch on, too
     ...(saved.notesGpuLayers ? { gpuLayers: saved.notesGpuLayers } : {}), onGpuLayers: (l) => updateSettings(settingsFile, { notesGpuLayers: l }),
   })
-  if (engine instanceof UtilityEngine) probeGpu = () => engine.probe().then((g) => {
+  // with a Mistral key, notes and answers go to Mistral Large; the local engine keeps the meaning search's embeddings
+  const engine = !isFake() && mistralOn() ? new MistralEngine(localEngine) : localEngine
+  if (localEngine instanceof UtilityEngine) probeGpu = () => localEngine.probe().then((g) => {
     console.info('NOTES', `graphics: ${g.gpuType || 'none'}${g.gpuNames.length ? ` (${g.gpuNames.join(', ')})` : ''}, ${g.vramTotalGB.toFixed(1)} GB`)
     return g
   }, (e) => { console.warn("couldn't check the graphics", e); return null })
